@@ -166,6 +166,15 @@ class AppServer:
     def start_turn(self, tid: str, text: str) -> dict:
         return self.call("turn/start", {"threadId": tid, "input": [{"type": "text", "text": text}]})
 
+    def interrupt_turn(self, tid: str, turn_id: str) -> dict:
+        return self.call("turn/interrupt", {"threadId": tid, "turnId": turn_id})
+
+    def pause_goal(self, tid: str, objective: str | None = None) -> dict:
+        params = {"threadId": tid, "origin": "user", "status": "paused"}
+        if objective:
+            params["objective"] = objective
+        return self.call("thread/goal/set", params)
+
     def alive(self) -> bool:
         return self.proc.poll() is None
 
@@ -265,6 +274,34 @@ class Timer:
                     n += 1
             self._save()
             return {"ok": True, "cancelled": n}
+        if kind == "stop":
+            # 收尾：打断当前 turn + 把 goal 置 paused（用户明确要求），不再自动续跑。
+            active = self.state.get("active") or self.state.get("last_active")
+            result: dict = {"ok": True, "stopped": [], "cancelled": 0}
+            for job in self.state["jobs"]:
+                if job["status"] == "waiting":
+                    job["status"] = "cancelled"
+                    result["cancelled"] += 1
+            if active and active.get("thread"):
+                tid = active["thread"]
+                try:
+                    srv = self.ensure_server(active.get("cwd") or os.getcwd())
+                    if active.get("turn_id") and self.state.get("active"):
+                        srv.interrupt_turn(tid, active["turn_id"])
+                        result["stopped"].append({"thread": tid, "turn": active["turn_id"]})
+                    goal = srv.pause_goal(tid, active.get("goal"))
+                    result["goal"] = (goal.get("goal") or {}).get("status")
+                    active["status"] = "stopped"
+                    active["stopped"] = now_str()
+                except Exception as exc:  # noqa: BLE001
+                    active["status"] = "error"
+                    active["error"] = f"{type(exc).__name__}: {exc}"
+                    result["ok"] = False
+                    result["error"] = active["error"]
+                self.state["active"] = None
+                self.state["last_active"] = active
+            self._save()
+            return result
         return {"ok": False, "error": f"unknown cmd {kind}"}
 
     def tick(self) -> None:
@@ -274,6 +311,7 @@ class Timer:
                 active["status"] = "error"
                 active["error"] = "app-server 已退出（turn 随之中断）"
                 self.log(f"任务 #{active['id']} 失败：app-server 退出")
+                self.state["last_active"] = active
                 self.state["active"] = None
                 self._save()
                 return
@@ -285,6 +323,7 @@ class Timer:
                     active["hint"] = ("goal 被标 blocked；若 tokens_used=0 多半是鉴权失败，"
                                       "看该线程 rollout 里 task_complete.error")
                 self.log(f"任务 #{active['id']} 结束：{row['status']} tokens={row['tokens_used']}")
+                self.state["last_active"] = active
                 self.state["active"] = None
                 self._save()
             return
@@ -311,10 +350,11 @@ class Timer:
             row = db_goal(tid)
             if not row or row.get("status") != "active":
                 raise RuntimeError(f"goal 没挂上：{json.dumps(row, ensure_ascii=False)}")
-            srv.start_turn(tid, job["kickoff"])
+            turn = srv.start_turn(tid, job["kickoff"])
+            job["turn_id"] = ((turn or {}).get("turn") or {}).get("id")
             job["status"] = "running"
             job["started"] = now_str()
-            self.log(f"任务 #{job['id']} 已起 turn")
+            self.log(f"任务 #{job['id']} 已起 turn {job.get('turn_id')}")
         except Exception as exc:  # noqa: BLE001
             job["status"] = "error"
             job["error"] = f"{type(exc).__name__}: {exc}"
@@ -457,6 +497,7 @@ def main() -> int:
 
     sub.add_parser("status", help="打印任务与 goal 状态")
     sub.add_parser("cancel", help="取消所有排队中的任务")
+    sub.add_parser("stop", help="收尾：打断当前 turn 并把 goal 置 paused")
     sub.add_parser("serve", help="前台运行 server（平时由客户端自动拉起）")
     sub.add_parser("smoke", help="协议自检")
 
@@ -479,6 +520,11 @@ def main() -> int:
 
     if args.action == "cancel":
         reply = bridge_send({"cmd": "cancel"}) or {"ok": False, "error": "server 没在跑"}
+        print(json.dumps(reply, ensure_ascii=False))
+        return 0 if reply.get("ok") else 1
+
+    if args.action == "stop":
+        reply = bridge_send({"cmd": "stop"}) or {"ok": False, "error": "server 没在跑"}
         print(json.dumps(reply, ensure_ascii=False))
         return 0 if reply.get("ok") else 1
 
